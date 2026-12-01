@@ -1,0 +1,16 @@
+[package]
+name = "vr2normal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+default-run = "vr2normal"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+eframe = { version = "0.37.0", features = ["wgpu"] }
+rfd = "0.18.0"
+ctrlc = "3"
+tempfile = "3.27"
