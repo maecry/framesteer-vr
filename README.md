@@ -7,9 +7,21 @@ Reframe VR180 and 360° footage into flat video. Steer the camera while the vide
 - Export up to 4K in H.264 or H.265, with optional audio copy, progress, ETA, and cancellation.
 - Save the camera path and export settings in a `.vr2n.json` project for later editing or command-line export.
 
+## Why FrameSteer VR?
+
+I built FrameSteer VR after using VR2Normal to reframe VR footage. On longer clips, I wanted to follow the action while the video was playing and fine-tune the camera path afterward. FrameSteer VR records live camera moves into editable keyframes so you can make a first pass and then fix the moments that need attention.
+
+| | FrameSteer VR | VR2Normal |
+| --- | --- | --- |
+| Camera editing | Steer during playback, record a pass, then retime and edit keyframes on the timeline. | Set timed camera movements and smooth transitions with camera controls and shortcuts. |
+| Export workflow | Render in-app with progress and cancellation, or export a saved project directly from the CLI. | Generates the FFmpeg command and camera instructions, which can also be run separately or on another machine. |
+| Current scope | Windows editor with H.264 and H.265 export. | Windows, Linux, and macOS, with a broader range of projections, encoders, filters, and clip formats. |
+
+Both use FFmpeg’s `v360` filter for export. VR2Normal is the inspiration for the virtual-camera approach. [VR2Normal project](https://gitlab.com/vongooB9/vr2normal) · [VR2Normal feature reference](https://vongoob9.gitlab.io/vr2normal/linux.html)
+
 ## Install on Windows
 
-Use the 64-bit setup wizard from the repository’s **Releases** page. It installs both the editor and the CLI for your Windows account. Keep **Download FFmpeg and FFprobe** selected for a fresh setup.
+Use the 64-bit setup wizard to install both the editor and the CLI for your Windows account. Keep **Download FFmpeg and FFprobe** selected for a fresh setup. [GitHub Releases](https://github.com/maecry/framesteer-vr/releases)
 
 The portable ZIP also contains both executables. For a portable or source build, use [FFmpeg 9.1 Essentials](https://github.com/GyanD/codexffmpeg/releases/tag/9.1), which includes the required `v360` filter and x264/x265 encoders. Put the extracted kit’s `bin` directory on `PATH` or set `VR2N_FFMPEG` and `VR2N_FFPROBE` to the full paths of the two executables.
 
