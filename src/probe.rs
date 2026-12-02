@@ -9,6 +9,17 @@ pub struct VideoInfo {
     pub duration: f64,
     pub has_audio: bool,
     pub video_start_offset: f64,
+    #[serde(default)]
+    pub gpu: GpuVideoInfo,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuVideoInfo {
+    pub rate: String,
+    pub pixel_format: Option<String>,
+    pub colors: [Option<String>; 4],
+    pub has_display_transform: bool,
+    pub audio_stream_index: Option<u64>,
 }
 
 fn ratio(s: &str) -> Option<f64> {
@@ -23,8 +34,8 @@ pub fn parse_ffprobe_json(json: &str) -> anyhow::Result<VideoInfo> {
     let streams = v["streams"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let kind = |k: &str| streams.iter().find(|s| s["codec_type"] == k);
     let vs = kind("video").ok_or_else(|| anyhow::anyhow!("no video stream"))?;
-    let fps = ["avg_frame_rate", "r_frame_rate"].iter()
-        .find_map(|k| vs[*k].as_str().and_then(ratio))
+    let (rate, fps) = ["avg_frame_rate", "r_frame_rate"].iter()
+        .find_map(|k| vs[*k].as_str().and_then(|rate| ratio(rate).map(|fps| (rate, fps))))
         .ok_or_else(|| anyhow::anyhow!("video stream has no valid frame rate"))?;
     let dim = |k: &str| vs[k].as_u64().map(|x| x as u32).ok_or_else(|| anyhow::anyhow!("missing {k}"));
     let duration = v["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok())
@@ -34,7 +45,19 @@ pub fn parse_ffprobe_json(json: &str) -> anyhow::Result<VideoInfo> {
     let start_time = |value: &serde_json::Value| value["start_time"].as_str()?.parse::<f64>().ok().filter(|t| t.is_finite());
     let video_start_offset = start_time(vs).zip(start_time(&v["format"]))
         .map_or(0.0, |(video, container)| (video - container).max(0.0));
-    Ok(VideoInfo { width: dim("width")?, height: dim("height")?, fps, duration, has_audio: kind("audio").is_some(), video_start_offset })
+    let gpu = GpuVideoInfo {
+        rate: rate.into(),
+        pixel_format: vs["pix_fmt"].as_str().map(str::to_owned),
+        colors: ["color_range", "color_space", "color_primaries", "color_transfer"]
+            .map(|key| vs[key].as_str().filter(|s| *s != "unknown").map(str::to_owned)),
+        has_display_transform: vs["side_data_list"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| entry["side_data_type"] == "Display Matrix")
+        }) || vs["tags"]["rotate"].as_str().is_some_and(|value| value != "0"),
+        audio_stream_index: streams.iter().filter(|stream| stream["codec_type"] == "audio")
+            .filter_map(|stream| Some((stream["channels"].as_u64().unwrap_or(0), std::cmp::Reverse(stream["index"].as_u64()?))))
+            .max().map(|(_, index)| index.0),
+    };
+    Ok(VideoInfo { width: dim("width")?, height: dim("height")?, fps, duration, has_audio: kind("audio").is_some(), video_start_offset, gpu })
 }
 
 pub fn probe(file: &std::path::Path) -> anyhow::Result<VideoInfo> {

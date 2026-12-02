@@ -6,6 +6,7 @@ mod cli;
 mod clock;
 mod decode;
 mod export;
+mod gpu_export;
 mod path;
 mod probe;
 mod project;

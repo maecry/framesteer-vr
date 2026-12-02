@@ -68,7 +68,7 @@ impl PreviewRenderer {
         let device = &rs.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("preview.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("projection.wgsl"), include_str!("preview.wgsl")).into()),
         });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -133,13 +133,20 @@ impl PreviewRenderer {
     }
 
     pub fn paint(&self, ui: &mut egui::Ui, rect: egui::Rect, cam: Camera, layout: InputLayout, stereo: Stereo) {
-        let mut u = [0u8; 32];
-        let vals = [cam.yaw, cam.pitch, cam.roll, cam.fov, rect.width(), rect.height()];
-        for (i, v) in vals.iter().enumerate() { u[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes()); }
-        u[24..28].copy_from_slice(&(layout as u32).to_le_bytes());
-        u[28..32].copy_from_slice(&(stereo as u32).to_le_bytes());
-        ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, PreviewCallback { uniforms: u, pending: self.pending.clone() }));
+        let uniforms = projection_uniforms(cam, layout, stereo, rect.width(), rect.height());
+        ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, PreviewCallback { uniforms, pending: self.pending.clone() }));
     }
+}
+
+pub(crate) fn projection_uniforms(cam: Camera, layout: InputLayout, stereo: Stereo, width: f32, height: f32) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    let values = [cam.yaw, cam.pitch, cam.roll, cam.fov, width, height];
+    for (dest, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *dest = value.to_le_bytes();
+    }
+    bytes[24..28].copy_from_slice(&(layout as u32).to_le_bytes());
+    bytes[28..32].copy_from_slice(&(stereo as u32).to_le_bytes());
+    bytes
 }
 
 struct PreviewCallback {
@@ -173,7 +180,8 @@ impl egui_wgpu::CallbackTrait for PreviewCallback {
 mod tests {
     #[test] fn preview_wgsl_validates() {
         use eframe::wgpu::naga;
-        let module = naga::front::wgsl::parse_str(include_str!("preview.wgsl")).unwrap_or_else(|e| panic!("{}", e.emit_to_string(include_str!("preview.wgsl"))));
+        let source = concat!(include_str!("projection.wgsl"), include_str!("preview.wgsl"));
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
             .validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(include_str!("preview.wgsl"))));
     }

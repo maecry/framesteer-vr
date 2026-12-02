@@ -1,4 +1,5 @@
 use crate::path::Path as CamPath;
+use crate::gpu_export::{GpuProjection, GPU_BILINEAR};
 use crate::probe::VideoInfo;
 use crate::sendcmd::{projection_filter, write_sendcmd, InputLayout, Stereo};
 use serde::{Deserialize, Serialize};
@@ -118,8 +119,36 @@ fn write_filter_graph(dir: &Path, commands: &str, projection: &str) -> std::io::
     std::fs::write(dir.join("export.ffgraph"), graph)
 }
 
+#[cfg(windows)]
+fn set_export_high_qos(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{
+        ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    };
+
+    // Keep CPU-intensive exports on high-performance scheduling even when the editor loses focus.
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // The child owns the process handle and the state remains valid for the duration of the call.
+    // If Windows declines the hint, the export can continue with normal scheduling.
+    unsafe {
+        SetProcessInformation(
+            child.as_raw_handle(),
+            ProcessPowerThrottling,
+            std::ptr::from_ref(&state).cast(),
+            std::mem::size_of_val(&state) as u32,
+        );
+    }
+}
+
 pub struct ExportJob {
     child: Child,
+    decoder: Option<Child>,
+    gpu_worker: Option<JoinHandle<anyhow::Result<()>>>,
     secs: Arc<Mutex<f64>>,
     projected: Arc<AtomicU64>,
     fps: f64,
@@ -143,9 +172,22 @@ impl ExportJob {
         let dir = output.parent().ok_or_else(|| anyhow::anyhow!("output has no directory"))?.to_path_buf();
         // Bare file names keep FFmpeg's filter parser insulated from Windows paths.
         let work = tempfile::Builder::new().prefix(EXPORT_WORK_PREFIX).tempdir_in(&dir)?;
-        let commands = write_sendcmd(path, info.fps, info.duration, info.video_start_offset);
-        let projection = projection_filter(layout, stereo, opts.out_w, opts.out_h, path.sample(0.0).clamped(), &opts.interp);
-        write_filter_graph(work.path(), &commands, &projection)?;
+        // The projection samples only the left/top eye: FFmpeg crops it, so half the bytes cross the pipe and PCIe.
+        let eye = match stereo {
+            Stereo::SideBySide => VideoInfo { width: info.width / 2, ..info.clone() },
+            Stereo::TopBottom => VideoInfo { height: info.height / 2, ..info.clone() },
+            Stereo::Mono => info.clone(),
+        };
+        let gpu = if opts.interp == GPU_BILINEAR {
+            anyhow::ensure!(stereo == Stereo::Mono || eye.width.is_multiple_of(2) && eye.height.is_multiple_of(2),
+                "GPU projection requires even-sized source planes and stereo eye boundaries.");
+            Some(GpuProjection::new(&eye, opts.out_w, opts.out_h, layout, Stereo::Mono)?)
+        } else {
+            let commands = write_sendcmd(path, info.fps, info.duration, info.video_start_offset);
+            let projection = projection_filter(layout, stereo, opts.out_w, opts.out_h, path.sample(0.0).clamped(), &opts.interp);
+            write_filter_graph(work.path(), &commands, &projection)?;
+            None
+        };
         // Same directory (rename stays on one volume), same extension (ffmpeg picks the muxer from it).
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let mut partial = output.file_stem().unwrap_or_default().to_os_string();
@@ -153,9 +195,34 @@ impl ExportJob {
         if let Some(ext) = output.extension() { partial.push("."); partial.push(ext); }
         let partial = dir.join(partial);
 
-        let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "info", "-y", "-nostats", "-progress", "pipe:1", "-i"].map(OsString::from).to_vec();
-        args.push(input.into_os_string());
-        args.extend(["-/vf", "export.ffgraph"].map(OsString::from));
+        let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "info", "-y", "-nostats", "-progress", "pipe:1"].map(OsString::from).to_vec();
+        let copy_audio = info.has_audio && opts.audio_copy;
+        let pixel_format = info.gpu.pixel_format.as_deref().unwrap_or("yuv420p");
+        if gpu.is_some() {
+            let size = format!("{}x{}", opts.out_w, opts.out_h);
+            let offset = info.video_start_offset.to_string();
+            args.extend(["-f", "rawvideo", "-pixel_format", pixel_format, "-video_size", &size,
+                "-framerate", &info.gpu.rate, "-itsoffset", &offset, "-i", "pipe:0"].map(OsString::from));
+            if copy_audio {
+                args.push("-i".into());
+                args.push(input.as_os_str().into());
+            }
+            args.extend(["-map", "0:v:0"].map(OsString::from));
+            if copy_audio {
+                let stream = info.gpu.audio_stream_index.map_or_else(|| "1:a:0".into(), |index| format!("1:{index}"));
+                args.extend([OsString::from("-map"), stream.into()]);
+            }
+            for (option, value) in ["-color_range", "-colorspace", "-color_primaries", "-color_trc"].into_iter().zip(&info.gpu.colors) {
+                if let Some(value) = value {
+                    args.push(option.into());
+                    args.push(value.into());
+                }
+            }
+        } else {
+            args.push("-i".into());
+            args.push(input.as_os_str().into());
+            args.extend(["-/vf", "export.ffgraph"].map(OsString::from));
+        }
         let quality = opts.crf.to_string();
         let encoding: &[&str] = if opts.amd_hardware {
             &["-c:v", opts.codec.amf_encoder(), "-pix_fmt", "nv12", "-quality", "balanced", "-rc", "cqp", "-qp_i", &quality, "-qp_p", &quality]
@@ -163,16 +230,53 @@ impl ExportJob {
             &["-c:v", opts.codec.encoder(), "-preset", &opts.preset, "-crf", &quality]
         };
         args.extend(encoding.iter().map(OsString::from));
-        if info.has_audio && opts.audio_copy { args.extend(["-c:a", "copy"].map(OsString::from)); } else { args.push("-an".into()); }
+        if copy_audio { args.extend(["-c:a", "copy"].map(OsString::from)); } else { args.push("-an".into()); }
         args.push(partial.clone().into_os_string());
 
         let mut child = crate::settings::hidden_command(crate::settings::ffmpeg_path())
             .current_dir(work.path()).args(&args)
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            .stdin(if gpu.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
             .map_err(|e| anyhow::Error::from(e).context("Can't start ffmpeg"))?;
+        #[cfg(windows)]
+        set_export_high_qos(&child);
         let secs = Arc::new(Mutex::new(0.0));
         let projected = Arc::new(AtomicU64::new(0));
         let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let (decoder, gpu_worker, decoder_log) = if let Some(gpu) = gpu {
+            // GPU decode with an explicit download: 4K60 AV1 went from 106 to ~176 fps (implicit download was ~128).
+            let hw = pixel_format == "yuv420p" && gpu_decodes(&input);
+            let hw_args: &[&str] = if hw { &["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"] } else { &[] };
+            let filter = format!("{}fps=fps={},scale={}:{},crop={}:{}:0:0", if hw { "hwdownload,format=nv12," } else { "" },
+                info.gpu.rate, info.width, info.height, eye.width, eye.height);
+            let decoder = crate::settings::hidden_command(crate::settings::ffmpeg_path())
+                .args(["-hide_banner", "-loglevel", "error", "-xerror", "-noautorotate"]).args(hw_args).arg("-i").arg(&input)
+                .args(["-map", "0:v:0", "-an", "-vf", &filter, "-pix_fmt", pixel_format, "-f", "rawvideo", "pipe:1"])
+                .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+            let mut decoder = match decoder {
+                Ok(decoder) => decoder,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(error.into());
+                }
+            };
+            #[cfg(windows)]
+            set_export_high_qos(&decoder);
+            let decoded = decoder.stdout.take().unwrap();
+            let decoder_errors = decoder.stderr.take().unwrap();
+            let encoder = child.stdin.take().unwrap();
+            let (path, frames) = (path.clone(), projected.clone());
+            let worker = std::thread::spawn(move || gpu.run(decoded, encoder, &eye, &path, &frames));
+            let errors = tail.clone();
+            let log = std::thread::spawn(move || {
+                for line in BufReader::new(decoder_errors).lines().map_while(Result::ok) {
+                    push_export_log(&errors, line);
+                }
+            });
+            (Some(decoder), Some(worker), Some(log))
+        } else { (None, None, None) };
         let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let s = secs.clone();
         let fps = info.fps;
@@ -194,12 +298,12 @@ impl ExportJob {
                     }
                     continue;
                 }
-                let mut q = t.lock().unwrap();
-                if q.len() == 20 { q.pop_front(); }
-                q.push_back(l);
+                push_export_log(&t, l);
             }
         });
-        Ok(ExportJob { child, secs, projected, fps, tail, readers: vec![r1, r2], duration: info.duration, output, overwrite: true, partial, work: Some(work), state: None })
+        let mut readers = vec![r1, r2];
+        readers.extend(decoder_log);
+        Ok(ExportJob { child, decoder, gpu_worker, secs, projected, fps, tail, readers, duration: info.duration, output, overwrite: true, partial, work: Some(work), state: None })
     }
 
     /// What the Export dialog calls.
@@ -221,11 +325,24 @@ impl ExportJob {
     }
 
     fn finish(&mut self, st: ExportStatus) -> ExportStatus {
+        self.finish_gpu(false).ok();
         for r in self.readers.drain(..) { let _ = r.join(); }
         self.work.take();
         let _ = std::fs::remove_file(&self.partial);
         self.state = Some(st.clone());
         st
+    }
+
+    fn finish_gpu(&mut self, require_success: bool) -> anyhow::Result<()> {
+        if let Some(mut decoder) = self.decoder.take() {
+            if !require_success { let _ = decoder.kill(); }
+            let status = decoder.wait();
+            let worker = self.gpu_worker.take().unwrap().join()
+                .map_err(|_| anyhow::anyhow!("GPU projection worker stopped unexpectedly"));
+            worker??;
+            if require_success { anyhow::ensure!(status?.success(), "FFmpeg could not decode the source video completely."); }
+        }
+        Ok(())
     }
 
     pub fn poll(&mut self) -> ExportStatus {
@@ -237,22 +354,36 @@ impl ExportJob {
                 let fraction = (secs / self.duration.max(f64::EPSILON)).clamp(0.0, 1.0) as f32;
                 ExportStatus::Running(ExportProgress { fraction, projected_frames })
             }
-            Ok(Some(st)) if st.success() => match self.publish() {
-                Ok(()) => self.finish(ExportStatus::Done),
-                Err(e) => {
-                    // Only the last step failed (e.g. the target is open in a player): keep the render.
-                    let kept = std::mem::take(&mut self.partial);
-                    self.finish(ExportStatus::Failed(format!("Can't replace {}: {e}
-The finished export was kept as {}", self.output.display(), kept.display())))
+            Ok(Some(st)) if st.success() => {
+                if let Err(error) = self.finish_gpu(true) {
+                    return self.finish(ExportStatus::Failed(format!("{error:#}")));
                 }
-            },
+                match self.publish() {
+                    Ok(()) => self.finish(ExportStatus::Done),
+                    Err(e) => {
+                        // Only the last step failed (e.g. the target is open in a player): keep the render.
+                        let kept = std::mem::take(&mut self.partial);
+                        self.finish(ExportStatus::Failed(format!("Can't replace {}: {e}
+The finished export was kept as {}", self.output.display(), kept.display())))
+                    }
+                }
+            }
             Ok(Some(st)) => {
+                let gpu_result = self.finish_gpu(false);
                 for r in self.readers.drain(..) { let _ = r.join(); } // stderr tail must be complete
                 let msg = self.tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
                 let msg = if msg.trim().is_empty() { format!("ffmpeg exited with code {}", st.code().map_or("?".into(), |c| c.to_string())) } else { msg };
+                let msg = match gpu_result {
+                    Ok(()) => msg,
+                    Err(error) => format!("{error:#}\n{msg}"),
+                };
                 self.finish(ExportStatus::Failed(msg))
             }
-            Err(e) => self.finish(ExportStatus::Failed(e.to_string())),
+            Err(e) => {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.finish(ExportStatus::Failed(e.to_string()))
+            }
         }
     }
 
@@ -264,6 +395,21 @@ The finished export was kept as {}", self.output.display(), kept.display())))
         let _ = self.child.wait();
         self.finish(ExportStatus::Cancelled);
     }
+}
+
+/// Whether the GPU (D3D11) can decode `input` and hand frames back, tried on its first frame.
+fn gpu_decodes(input: &Path) -> bool {
+    crate::settings::hidden_command(crate::settings::ffmpeg_path())
+        .args(["-hide_banner", "-loglevel", "error", "-xerror", "-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11", "-i"]).arg(input)
+        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", "hwdownload,format=nv12", "-f", "null", "-"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status().is_ok_and(|s| s.success())
+}
+
+fn push_export_log(tail: &Mutex<VecDeque<String>>, line: String) {
+    let mut entries = tail.lock().unwrap();
+    if entries.len() == 20 { entries.pop_front(); }
+    entries.push_back(line);
 }
 
 impl Drop for ExportJob {
@@ -439,6 +585,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(st, ExportStatus::Done);
         assert!(exists);
+    }
+    #[test]
+    fn gpu_export_publishes_only_complete_renders() {
+        let Some((dir, src, info)) = setup("gpu", 3) else { return };
+        let output = dir.join("gpu.mkv");
+        let options = ExportOptions { interp: GPU_BILINEAR.into(), ..opts() };
+        let start = || ExportJob::start(&src, &output, &info, InputLayout::HalfEquirect180, Stereo::Mono, &moving(), &options);
+        let mut job = match start() {
+            Ok(job) => job,
+            Err(error) if error.to_string().starts_with("No GPU adapter")
+                || error.to_string().starts_with("GPU projection needs a hardware adapter") => {
+                let _ = std::fs::remove_dir_all(&dir);
+                eprintln!("skip: {error}");
+                return;
+            }
+            Err(error) => panic!("{error:#}"),
+        };
+        assert_eq!(run(&mut job), ExportStatus::Done);
+        let original = std::fs::read(&output).unwrap();
+        let exported = probe(&output).unwrap();
+        assert_eq!(exported.width, 320);
+        assert!((exported.duration - 3.0).abs() < 0.05);
+        // Side-by-side: FFmpeg crops the left eye before the GPU sees it.
+        let stereo = ExportJob::start(&src, &dir.join("sbs.mkv"), &info, InputLayout::HalfEquirect180, Stereo::SideBySide, &moving(), &options).unwrap();
+        assert_eq!(run(&mut { stereo }), ExportStatus::Done);
+        let mut cancelled = start().unwrap();
+        cancelled.cancel();
+        assert_eq!(cancelled.poll(), ExportStatus::Cancelled);
+        assert_eq!(std::fs::read(&output).unwrap(), original);
+        assert!(!leftovers(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test] fn active_export_cancels_and_preserves_the_destination() {
         let Some((dir, src, info)) = setup("active", 3) else { return };

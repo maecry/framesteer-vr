@@ -28,8 +28,16 @@ struct Video { file: PathBuf, info: VideoInfo }
 /// A running decoder started at `seek_t`, the pts of the last frame shown, and a frame pulled too early to show.
 struct Decoding { dec: Decoder, started: Instant, seek_t: f64, last_pts: Option<f64>, held: Option<Frame> }
 
-/// The Export dialog. `status` is the last poll of `job`, or a start error.
-struct ExportUi { open: bool, output: String, ask_overwrite: bool, job: Option<ActiveExport>, status: Option<ExportStatus>, target: PathBuf, started: Instant, elapsed: f64 }
+/// An export waiting for the running one: a snapshot, so the editor can move on to other projects.
+struct Queued { project: Project, info: VideoInfo, output: PathBuf }
+
+/// The Export panel. `status` is the last poll of `job`, or a start error.
+struct ExportUi {
+    open: bool, output: String, ask_overwrite: bool, job: Option<ActiveExport>, status: Option<ExportStatus>, target: PathBuf, started: Instant, elapsed: f64,
+    queue: std::collections::VecDeque<Queued>,
+    /// Finished exports this session, oldest first.
+    finished: Vec<(PathBuf, ExportStatus)>,
+}
 
 pub struct App {
     renderer: PreviewRenderer,
@@ -91,7 +99,7 @@ impl App {
             status: String::new(),
             dirty: false,
             title: crate::APP_NAME.into(),
-            exp: ExportUi { open: false, output: String::new(), ask_overwrite: false, job: None, status: None, target: PathBuf::new(), started: Instant::now(), elapsed: 0.0 },
+            exp: ExportUi { open: false, output: String::new(), ask_overwrite: false, job: None, status: None, target: PathBuf::new(), started: Instant::now(), elapsed: 0.0, queue: Default::default(), finished: Vec::new() },
             quit_ask: None,
             quit_after_export: false,
             #[cfg(windows)]
@@ -180,19 +188,36 @@ impl App {
 
     fn exporting(&self) -> bool { matches!(self.exp.status, Some(ExportStatus::Running(_))) }
 
+    /// Starts the export now, or queues it behind the running one.
     fn start_export(&mut self) {
-        let Some(p) = self.project() else { return };
+        let Some(project) = self.project() else { return };
         let Some(v) = &self.video else { return };
-        let out = PathBuf::from(self.exp.output.trim());
-        self.exp.job = None; // the previous, finished job
-        match ActiveExport::start(p, v.info.clone(), out.clone()) {
-            Ok(j) => {
-                self.exp.job = Some(j);
-                self.exp.status = Some(ExportStatus::Running(ExportProgress::default()));
-                self.exp.target = std::path::absolute(&out).unwrap_or(out);
-                (self.exp.started, self.exp.elapsed) = (Instant::now(), 0.0);
+        let output = PathBuf::from(self.exp.output.trim());
+        let output = std::path::absolute(&output).unwrap_or(output);
+        let item = Queued { project, info: v.info.clone(), output };
+        if self.exporting() { self.exp.queue.push_back(item); } else { self.launch(item); }
+    }
+
+    /// Starts `item`; on a start failure, records it and moves on down the queue.
+    fn launch(&mut self, mut item: Queued) {
+        loop {
+            self.exp.job = None; // the previous, finished job
+            self.exp.target = item.output.clone();
+            match ActiveExport::start(item.project, item.info, item.output) {
+                Ok(j) => {
+                    self.exp.job = Some(j);
+                    self.exp.status = Some(ExportStatus::Running(ExportProgress::default()));
+                    (self.exp.started, self.exp.elapsed) = (Instant::now(), 0.0);
+                    return;
+                }
+                Err(e) => {
+                    let st = ExportStatus::Failed(format!("{e:#}"));
+                    self.exp.finished.push((self.exp.target.clone(), st.clone()));
+                    self.exp.status = Some(st);
+                }
             }
-            Err(e) => self.exp.status = Some(ExportStatus::Failed(format!("{e:#}"))),
+            let Some(next) = self.exp.queue.pop_front() else { return };
+            item = next;
         }
     }
 
@@ -200,8 +225,18 @@ impl App {
         let Some(j) = self.exp.job.as_ref() else { return };
         let st = j.poll();
         if matches!(st, ExportStatus::Running(_)) { self.exp.elapsed = self.exp.started.elapsed().as_secs_f64(); }
-        else if self.exporting() { self.exp.open = true; } // just finished: show the result even if the dialog was closed
+        else if self.exporting() {
+            self.exp.finished.push((self.exp.target.clone(), st.clone()));
+            if let Some(next) = self.exp.queue.pop_front() { return self.launch(next); }
+            self.exp.open = true; // the queue is done: show the result even if the panel was closed
+        }
         self.exp.status = Some(st);
+    }
+
+    /// Whether `output` is already the target of the running or a queued export.
+    fn output_taken(&self, output: &Path) -> bool {
+        let output = std::path::absolute(output).unwrap_or_else(|_| output.to_path_buf());
+        (self.exporting() && self.exp.target == output) || self.exp.queue.iter().any(|q| q.output == output)
     }
 
     fn cancel_export(&mut self) {
@@ -360,9 +395,10 @@ impl App {
             });
             if (self.layout, self.stereo) != before { self.dirty = true; }
             ui.separator();
-            if ui.add_enabled(self.video.is_some(), egui::Button::new("Export…")).clicked() { self.exp.open = true; }
+            if ui.add_enabled(self.video.is_some(), egui::Button::new("Export")).clicked() { self.exp.open = !self.exp.open; }
             if let (Some(ExportStatus::Running(progress)), false) = (&self.exp.status, self.exp.open) {
-                if ui.button(format!("Exporting {:.2}%", progress.fraction * 100.0)).clicked() { self.exp.open = true; }
+                let queued = match self.exp.queue.len() { 0 => String::new(), n => format!(" (+{n} queued)") };
+                if ui.button(format!("Exporting {:.2}%{queued}", progress.fraction * 100.0)).clicked() { self.exp.open = true; }
             }
             #[cfg(windows)]
             self.updates.button(ui);
@@ -370,15 +406,22 @@ impl App {
         });
     }
 
-    fn export_window(&mut self, ctx: &egui::Context) {
-        let (mut open, running, before) = (self.exp.open, self.exporting(), self.export.clone());
+    fn export_panel(&mut self, ui: &mut egui::Ui) {
+        let (running, before) = (self.exporting(), self.export.clone());
         let (mut start, mut cancel) = (false, false);
-        egui::Window::new("Export").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.add_enabled_ui(!running, |ui| {
+        ui.horizontal(|ui| {
+            ui.heading("Export");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("✕").on_hover_text("Hide the export panel").clicked() { self.exp.open = false; }
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.scope(|ui| {
                 egui::Grid::new("export_opts").num_columns(2).show(ui, |ui| {
                     ui.label("Output");
                     ui.horizontal(|ui| {
-                        if ui.add(egui::TextEdit::singleline(&mut self.exp.output).desired_width(380.0)).changed() { self.exp.ask_overwrite = false; }
+                        if ui.add(egui::TextEdit::singleline(&mut self.exp.output).desired_width(180.0)).changed() { self.exp.ask_overwrite = false; }
                         if ui.button("Browse…").clicked() {
                             let cur = PathBuf::from(self.exp.output.trim());
                             let mut dlg = rfd::FileDialog::new().add_filter("Video", &["mkv", "mp4"]);
@@ -415,11 +458,14 @@ impl App {
                     ui.add(egui::Slider::new(&mut e.crf, 0..=51)).on_hover_text("Lower values favor quality.");
                     ui.end_row();
                     ui.label("Projection");
-                    let interpolations = [("linear", "Bilinear (fast)"), ("cubic", "Bicubic"), ("lanczos", "Lanczos")];
+                    let interpolations = [
+                        (crate::gpu_export::GPU_BILINEAR, "Bilinear (GPU)"),
+                        ("linear", "Bilinear (fast CPU)"), ("cubic", "Bicubic"), ("lanczos", "Lanczos"),
+                    ];
                     let label = interpolations.iter().find(|(key, _)| *key == e.interp).map_or(e.interp.as_str(), |(_, label)| *label);
                     egui::ComboBox::from_id_salt("interp").selected_text(label).show_ui(ui, |ui| {
                         for (key, label) in interpolations { ui.selectable_value(&mut e.interp, key.to_owned(), label); }
-                    }).response.on_hover_text("FFmpeg runs VR projection on the CPU.");
+                    }).response.on_hover_text("GPU projection supports 8-bit SDR 4:2:0 footage and renders at a constant frame rate.");
                     ui.end_row();
                     ui.label("Audio");
                     ui.checkbox(&mut e.audio_copy, "Copy audio");
@@ -431,8 +477,10 @@ impl App {
                         if ui.button("Yes").clicked() { (start, self.exp.ask_overwrite) = (true, false); }
                         if ui.button("No").clicked() { self.exp.ask_overwrite = false; }
                     });
-                } else if ui.button("Start").clicked() {
-                    if Path::new(self.exp.output.trim()).exists() { self.exp.ask_overwrite = true; } else { start = true; }
+                } else if ui.add_enabled(self.video.is_some(), egui::Button::new(if running { "Add to queue" } else { "Start" })).clicked() {
+                    let output = Path::new(self.exp.output.trim());
+                    if self.output_taken(output) { self.status = "That output file is already being exported or queued.".into(); }
+                    else if output.exists() { self.exp.ask_overwrite = true; } else { start = true; }
                 }
             });
             ui.separator();
@@ -461,13 +509,37 @@ impl App {
                 Some(ExportStatus::Failed(msg)) => {
                     ui.colored_label(egui::Color32::LIGHT_RED, "Export failed");
                     egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| ui.monospace(msg));
-                    if ui.button("Copy").clicked() { ctx.copy_text(msg.clone()); }
+                    if ui.button("Copy").clicked() { ui.ctx().copy_text(msg.clone()); }
                 }
                 Some(ExportStatus::Cancelled) => { ui.label("Cancelled"); }
                 None => {}
             }
+            let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if !self.exp.queue.is_empty() {
+                ui.separator();
+                ui.label(format!("Queued ({})", self.exp.queue.len()));
+                let mut remove = None;
+                for (i, q) in self.exp.queue.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("✕").on_hover_text("Remove from the queue").clicked() { remove = Some(i); }
+                        ui.label(format!("{}. {}", i + 1, name(&q.output))).on_hover_text(q.output.display().to_string());
+                    });
+                }
+                if let Some(i) = remove { self.exp.queue.remove(i); }
+            }
+            if self.exp.finished.len() > 1 || (self.exp.finished.len() == 1 && running) {
+                ui.separator();
+                ui.label("Finished");
+                for (path, st) in self.exp.finished.iter().rev() {
+                    let (mark, detail) = match st {
+                        ExportStatus::Done => ("✔", path.display().to_string()),
+                        ExportStatus::Failed(msg) => ("✖", msg.clone()),
+                        _ => ("–", "Cancelled".into()),
+                    };
+                    ui.label(format!("{mark} {}", name(path))).on_hover_text(detail);
+                }
+            }
         });
-        self.exp.open = open;
         if self.export != before { self.dirty = true; }
         if cancel { self.cancel_export(); }
         if start { self.start_export(); }
@@ -506,6 +578,7 @@ impl App {
         if yes {
             self.quit_ask = None;
             if m == EXPORTING {
+                self.exp.queue.clear();
                 self.cancel_export();
                 self.quit_after_export = true;
             } else {
@@ -577,8 +650,8 @@ impl eframe::App for App {
             if r.path_changed { self.path_edited(); }
         });
         egui::Panel::bottom("status").show(ui, |ui| self.status_row(ui));
+        if self.exp.open { egui::Panel::right("export").resizable(true).default_size(340.0).show(ui, |ui| self.export_panel(ui)); }
         egui::CentralPanel::default_margins().show(ui, |ui| self.preview(ui));
-        self.export_window(&ctx);
         #[cfg(windows)]
         {
             let can_install = !self.dirty && self.recorder.is_none() && !self.exporting() && self.quit_ask.is_none();

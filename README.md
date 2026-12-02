@@ -34,7 +34,7 @@ The editor checks GitHub for a newer stable release at startup. Open **Updates**
 3. Edit the resulting keyframes on the timeline, then save the project with **Ctrl+S**.
 4. Open **Export**, choose the output path and encoding settings, and click **Start**.
 
-On a supported AMD Radeon GPU, enable **AMD GPU (AMF)** under **Encoder** to use hardware encoding for H.264 or H.265. Export projection runs on the CPU. Select **Bilinear (fast)** under **Projection** to reduce that work, or use **Lanczos** for sharper resampling.
+Choose **Bilinear (GPU)** under **Projection** for hardware-accelerated reframing of 8-bit SDR 4:2:0 footage. This mode exports at a constant frame rate. Choose a CPU projection for HDR, other pixel formats, or variable frame timing. On a supported AMD Radeon GPU, enable **AMD GPU (AMF)** under **Encoder** to also use hardware encoding for H.264 or H.265.
 
 Run this command in PowerShell from the installation or extracted ZIP folder.
 
