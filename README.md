@@ -25,12 +25,16 @@ Use the 64-bit setup wizard to install both the editor and the CLI for your Wind
 
 The portable ZIP also contains both executables. For a portable or source build, use [FFmpeg 9.1 Essentials](https://github.com/GyanD/codexffmpeg/releases/tag/9.1), which includes the required `v360` filter and x264/x265 encoders. Put the extracted kit’s `bin` directory on `PATH` or set `VR2N_FFMPEG` and `VR2N_FFPROBE` to the full paths of the two executables.
 
+The editor checks GitHub for a newer stable release at startup. Open **Updates** to download it. FrameSteer VR verifies the package against GitHub’s SHA-256 digest before offering to run Setup or save the portable ZIP. Save your work and finish any active export before installing.
+
 ## Edit and export
 
 1. Open a video and check its projection and stereo layout.
 2. Press **R** to arm recording and **Space** to play. Drag in the preview to steer. Pause or press **R** again to finish the pass.
 3. Edit the resulting keyframes on the timeline, then save the project with **Ctrl+S**.
 4. Open **Export**, choose the output path and encoding settings, and click **Start**.
+
+On a supported AMD Radeon GPU, enable **AMD GPU (AMF)** under **Encoder** to use hardware encoding for H.264 or H.265. Export projection runs on the CPU. Select **Bilinear (fast)** under **Projection** to reduce that work, or use **Lanczos** for sharper resampling.
 
 Run this command in PowerShell from the installation or extracted ZIP folder.
 
@@ -56,7 +60,7 @@ The editor and CLI are built as `vr2normal.exe` and `vr2normal-cli.exe`. The ins
 .\installer\build.ps1
 ```
 
-The setup executable is written to `target\installer`. On GitHub, branch pushes and pull requests run the Windows checks and upload the installer and portable ZIP as Actions artifacts. Pushing a tag such as `v0.1.0` that matches the version in `Cargo.toml` publishes both files to a GitHub Release.
+The script writes the Windows x64 installer and portable ZIP to `target\dist`. On GitHub, branch pushes and pull requests run the Windows checks and upload both packages as Actions artifacts. Pushing a tag such as `v0.1.0` that matches the version in `Cargo.toml` publishes both files to a GitHub Release.
 
 ## License
 

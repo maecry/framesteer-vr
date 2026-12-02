@@ -15,6 +15,9 @@ mod render;
 mod sendcmd;
 mod settings;
 mod timeline;
+#[cfg(windows)]
+mod update;
 
+pub const APP_NAME: &str = "FrameSteer VR";
 pub use app::App;
 pub use cli::run as run_cli;

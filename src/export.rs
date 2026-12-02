@@ -21,14 +21,25 @@ pub enum Codec { X265, X264 }
 
 impl Codec {
     fn encoder(&self) -> &'static str { match self { Self::X265 => "libx265", Self::X264 => "libx264" } }
+    fn amf_encoder(&self) -> &'static str { match self { Self::X265 => "hevc_amf", Self::X264 => "h264_amf" } }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExportOptions { pub out_w: u32, pub out_h: u32, pub codec: Codec, pub preset: String, pub crf: u8, pub audio_copy: bool, pub interp: String }
+pub struct ExportOptions {
+    pub out_w: u32,
+    pub out_h: u32,
+    pub codec: Codec,
+    pub preset: String,
+    pub crf: u8,
+    pub audio_copy: bool,
+    pub interp: String,
+    #[serde(default)]
+    pub amd_hardware: bool,
+}
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { out_w: 1920, out_h: 1080, codec: Codec::X265, preset: "medium".into(), crf: 24, audio_copy: true, interp: "lanczos".into() }
+        Self { out_w: 1920, out_h: 1080, codec: Codec::X265, preset: "medium".into(), crf: 24, audio_copy: true, interp: "lanczos".into(), amd_hardware: false }
     }
 }
 
@@ -144,7 +155,14 @@ impl ExportJob {
 
         let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "info", "-y", "-nostats", "-progress", "pipe:1", "-i"].map(OsString::from).to_vec();
         args.push(input.into_os_string());
-        for a in ["-/vf", "export.ffgraph", "-c:v", opts.codec.encoder(), "-preset", &opts.preset, "-crf", &opts.crf.to_string()] { args.push(a.into()); }
+        args.extend(["-/vf", "export.ffgraph"].map(OsString::from));
+        let quality = opts.crf.to_string();
+        let encoding: &[&str] = if opts.amd_hardware {
+            &["-c:v", opts.codec.amf_encoder(), "-pix_fmt", "nv12", "-quality", "balanced", "-rc", "cqp", "-qp_i", &quality, "-qp_p", &quality]
+        } else {
+            &["-c:v", opts.codec.encoder(), "-preset", &opts.preset, "-crf", &quality]
+        };
+        args.extend(encoding.iter().map(OsString::from));
         if info.has_audio && opts.audio_copy { args.extend(["-c:a", "copy"].map(OsString::from)); } else { args.push("-an".into()); }
         args.push(partial.clone().into_os_string());
 

@@ -23,20 +23,25 @@ impl Stereo {
 
 pub fn write_sendcmd(path: &Path, fps: f64, duration: f64, video_start_offset: f64) -> String {
     let mut out = String::new();
-    let mut prev: Option<Camera> = None;
+    let mut prev = None;
     let mut n = 0u64;
     while (n as f64 / fps) < duration {
         let t = n as f64 / fps;
         n += 1;
         let c = path.sample(t).clamped();
-        if let Some(p) = prev {
-            let d = |a: f32, b: f32| (a - b).abs() > 0.001;
-            if !(d(c.yaw, p.yaw) || d(c.pitch, p.pitch) || d(c.roll, p.roll) || d(c.fov, p.fov)) { continue; }
-        }
-        prev = Some(c);
+        let values = [c.yaw, c.pitch, c.roll, c.fov].map(|v| format!("{v:.3}"));
         // Put each change between its frame and the previous one so timestamp rounding cannot delay it.
         let command_t = if t == 0.0 { 0.0 } else { t + video_start_offset - 0.5 / fps };
-        let _ = writeln!(out, "{command_t:.6} [enter] v360 yaw {:.3}, [enter] v360 pitch {:.3}, [enter] v360 roll {:.3}, [enter] v360 d_fov {:.3};", c.yaw, c.pitch, c.roll, c.fov);
+        let mut separator = None;
+        // v360 rebuilds its projection map for each command.
+        for (i, name) in ["yaw", "pitch", "roll", "d_fov"].into_iter().enumerate() {
+            if prev.as_ref().is_some_and(|p: &[String; 4]| p[i] == values[i]) { continue; }
+            if let Some(s) = separator { out.push_str(s); } else { let _ = write!(out, "{command_t:.6} "); }
+            let _ = write!(out, "[enter] v360 {name} {}", values[i]);
+            separator = Some(", ");
+        }
+        if separator.is_some() { out.push_str(";\n"); }
+        prev = Some(values);
     }
     out
 }
@@ -72,7 +77,8 @@ mod tests {
         p.insert(Keyframe{ t:1.0, cam:Camera{yaw:-170.0,..Default::default()}, ease:Ease::Linear });
         let s = write_sendcmd(&p, 29.97, 2.0, 0.0);
         assert!(s.lines().count() >= 29 && s.lines().count() <= 32);
-        for l in s.lines() { let y: f32 = l.split_whitespace().nth(4).unwrap().trim_end_matches(',').parse().unwrap(); assert!((-180.0..=180.0).contains(&y)); }
+        for l in s.lines() { let y: f32 = l.split_whitespace().nth(4).unwrap().trim_end_matches([',', ';']).parse().unwrap(); assert!((-180.0..=180.0).contains(&y)); }
+        assert!(s.lines().skip(1).all(|line| !line.contains(',')));
     }
     #[test] fn out_of_range_keyframe_is_clamped() {
         let mut p = Path::default();

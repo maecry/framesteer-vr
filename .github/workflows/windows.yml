@@ -58,12 +58,12 @@ jobs:
           }
           "INNO_COMPILER=$compiler" >> $env:GITHUB_ENV
 
-      - name: Build x64 binaries and installer
+      - name: Build x64 installer and portable ZIP
         run: .\installer\build.ps1 -Compiler $env:INNO_COMPILER
 
       - name: Smoke-test setup and locate FFmpeg
         run: |
-          $setup = @(Get-ChildItem -LiteralPath 'target/installer' -Filter '*.exe' -File)
+          $setup = @(Get-ChildItem -LiteralPath 'target/dist' -Filter 'FrameSteer-VR-Setup-*-x64.exe' -File)
           if ($setup.Count -ne 1) { throw 'Expected exactly one installer.' }
           $directory = Join-Path $env:RUNNER_TEMP 'framesteer-install'
           $log = Join-Path $env:RUNNER_TEMP 'framesteer-setup.log'
@@ -76,7 +76,7 @@ jobs:
           $bin = Join-Path $directory 'ffmpeg/ffmpeg-9.1-essentials_build/bin'
           $ffmpeg = Join-Path $bin 'ffmpeg.exe'
           $ffprobe = Join-Path $bin 'ffprobe.exe'
-          foreach ($file in @($ffmpeg, $ffprobe, "$directory/vr2normal.exe", "$directory/vr2normal-cli.exe", "$directory/LICENSE")) {
+          foreach ($file in @($ffmpeg, $ffprobe, "$directory/vr2normal.exe", "$directory/vr2normal-cli.exe", "$directory/framesteer-install.ini", "$directory/LICENSE")) {
             if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing installed file $file." }
           }
           & "$directory/vr2normal-cli.exe" --help
@@ -90,22 +90,13 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Package portable ZIP and installer
-        run: |
-          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $version = ($metadata.packages | Where-Object name -eq 'vr2normal').version
-          $release = Join-Path $metadata.target_directory 'x86_64-pc-windows-msvc/release'
-          New-Item -ItemType Directory -Path 'target/dist' -Force | Out-Null
-          $files = @("$release/vr2normal.exe", "$release/vr2normal-cli.exe", 'README.md', 'LICENSE')
-          Compress-Archive -LiteralPath $files -DestinationPath "target/dist/FrameSteer-VR-$version-windows-x64.zip" -Force
-          Copy-Item -Path 'target/installer/*.exe' -Destination 'target/dist'
-
       - name: Upload Windows packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: framesteer-vr-windows-x64
-          path: target/dist/*
+          path: |
+            target/dist/FrameSteer-VR-Setup-*-x64.exe
+            target/dist/FrameSteer-VR-*-windows-x64.zip
           if-no-files-found: error
           compression-level: 0
 

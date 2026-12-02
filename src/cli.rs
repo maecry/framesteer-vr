@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "\
 Usage: vr2normal-cli [--output PATH] [--overwrite] PROJECT.json
 
-Export a saved VR2Normal project using its camera path and export settings.
+Export a saved FrameSteer VR project using its camera path and export settings.
   -o, --output PATH  Output video path (default: <source stem>_VR2Normal.mkv).
   --overwrite        Replace an existing output after a successful export.
   -h, --help         Show this help.

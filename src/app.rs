@@ -61,6 +61,8 @@ pub struct App {
     /// The quit confirmation being asked.
     quit_ask: Option<&'static str>,
     quit_after_export: bool,
+    #[cfg(windows)]
+    updates: crate::update::Updates,
 }
 
 impl App {
@@ -88,10 +90,12 @@ impl App {
             last_t: 0.0,
             status: String::new(),
             dirty: false,
-            title: "VR2Normal".into(),
+            title: crate::APP_NAME.into(),
             exp: ExportUi { open: false, output: String::new(), ask_overwrite: false, job: None, status: None, target: PathBuf::new(), started: Instant::now(), elapsed: 0.0 },
             quit_ask: None,
             quit_after_export: false,
+            #[cfg(windows)]
+            updates: crate::update::Updates::new(&cc.egui_ctx),
         };
         if let Some(f) = open { app.open_video(f); }
         Ok(app)
@@ -140,7 +144,7 @@ impl App {
             (Some(f), false) => f.clone(),
             _ => {
                 let default = self.project_file.clone().unwrap_or_else(|| default_project_path(&v.file));
-                let mut dlg = rfd::FileDialog::new().add_filter("VR2Normal project", &["json"]);
+                let mut dlg = rfd::FileDialog::new().add_filter("FrameSteer VR project", &["json"]);
                 if let Some(dir) = default.parent() { dlg = dlg.set_directory(dir); }
                 if let Some(name) = default.file_name() { dlg = dlg.set_file_name(name.to_string_lossy()); }
                 let Some(f) = dlg.save_file() else { return };
@@ -157,7 +161,7 @@ impl App {
     /// Before replacing the open video or project: keeps a REC pass, and asks before dropping unsaved changes.
     fn may_discard(&mut self) -> bool {
         self.flush_recording();
-        !self.dirty || rfd::MessageDialog::new().set_title("VR2Normal").set_description(DISCARD)
+        !self.dirty || rfd::MessageDialog::new().set_title(crate::APP_NAME).set_description(DISCARD)
             .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes
     }
 
@@ -338,7 +342,7 @@ impl App {
                 if let Some(f) = rfd::FileDialog::new().add_filter("Video", &["mp4", "mkv", "mov", "m4v", "avi", "webm", "ts"]).pick_file() { self.open_video(f); }
             }
             if ui.button("Open project…").clicked() && self.may_discard() {
-                if let Some(f) = rfd::FileDialog::new().add_filter("VR2Normal project", &["json"]).pick_file() { self.open_project(f); }
+                if let Some(f) = rfd::FileDialog::new().add_filter("FrameSteer VR project", &["json"]).pick_file() { self.open_project(f); }
             }
             if ui.add_enabled(self.video.is_some(), egui::Button::new("Save project")).clicked() { self.save_project(false); }
             if ui.add_enabled(self.video.is_some(), egui::Button::new("Save as…")).clicked() { self.save_project(true); }
@@ -360,6 +364,8 @@ impl App {
             if let (Some(ExportStatus::Running(progress)), false) = (&self.exp.status, self.exp.open) {
                 if ui.button(format!("Exporting {:.2}%", progress.fraction * 100.0)).clicked() { self.exp.open = true; }
             }
+            #[cfg(windows)]
+            self.updates.button(ui);
             if let Some(v) = &self.video { ui.label(v.file.file_name().unwrap_or_default().to_string_lossy()); }
         });
     }
@@ -395,13 +401,25 @@ impl App {
                         for c in [Codec::X265, Codec::X264] { ui.selectable_value(&mut e.codec, c, codec_name(c)); }
                     });
                     ui.end_row();
-                    ui.label("Preset");
-                    egui::ComboBox::from_id_salt("preset").selected_text(e.preset.as_str()).show_ui(ui, |ui| {
-                        for p in PRESETS { ui.selectable_value(&mut e.preset, p.to_string(), p); }
-                    });
+                    ui.label("Encoder");
+                    ui.checkbox(&mut e.amd_hardware, "AMD GPU (AMF)");
                     ui.end_row();
-                    ui.label("CRF");
-                    ui.add(egui::Slider::new(&mut e.crf, 0..=51));
+                    if !e.amd_hardware {
+                        ui.label("Preset");
+                        egui::ComboBox::from_id_salt("preset").selected_text(e.preset.as_str()).show_ui(ui, |ui| {
+                            for p in PRESETS { ui.selectable_value(&mut e.preset, p.to_string(), p); }
+                        });
+                        ui.end_row();
+                    }
+                    ui.label(if e.amd_hardware { "QP" } else { "CRF" });
+                    ui.add(egui::Slider::new(&mut e.crf, 0..=51)).on_hover_text("Lower values favor quality.");
+                    ui.end_row();
+                    ui.label("Projection");
+                    let interpolations = [("linear", "Bilinear (fast)"), ("cubic", "Bicubic"), ("lanczos", "Lanczos")];
+                    let label = interpolations.iter().find(|(key, _)| *key == e.interp).map_or(e.interp.as_str(), |(_, label)| *label);
+                    egui::ComboBox::from_id_salt("interp").selected_text(label).show_ui(ui, |ui| {
+                        for (key, label) in interpolations { ui.selectable_value(&mut e.interp, key.to_owned(), label); }
+                    }).response.on_hover_text("FFmpeg runs VR projection on the CPU.");
                     ui.end_row();
                     ui.label("Audio");
                     ui.checkbox(&mut e.audio_copy, "Copy audio");
@@ -561,6 +579,11 @@ impl eframe::App for App {
         egui::Panel::bottom("status").show(ui, |ui| self.status_row(ui));
         egui::CentralPanel::default_margins().show(ui, |ui| self.preview(ui));
         self.export_window(&ctx);
+        #[cfg(windows)]
+        {
+            let can_install = !self.dirty && self.recorder.is_none() && !self.exporting() && self.quit_ask.is_none();
+            self.updates.show(&ctx, can_install);
+        }
         self.quit_dialog(&ctx);
 
         let name = self.project_file.as_deref().or(self.video.as_ref().map(|v| v.file.as_path()));
@@ -585,10 +608,10 @@ fn codec_name(c: Codec) -> &'static str {
     match c { Codec::X265 => "x265", Codec::X264 => "x264" }
 }
 
-/// `VR2Normal — <file name>`, with ` *` when there are unsaved changes.
+/// The app name and file name, with ` *` when there are unsaved changes.
 fn window_title(file: Option<&Path>, dirty: bool) -> String {
-    let Some(f) = file else { return "VR2Normal".into() };
-    format!("VR2Normal — {}{}", f.file_name().unwrap_or_default().to_string_lossy(), if dirty { " *" } else { "" })
+    let Some(f) = file else { return crate::APP_NAME.into() };
+    format!("{} — {}{}", crate::APP_NAME, f.file_name().unwrap_or_default().to_string_lossy(), if dirty { " *" } else { "" })
 }
 
 /// The confirmation to ask before quitting, if any. The export is asked about first.
@@ -659,9 +682,9 @@ mod tests {
     }
 
     #[test] fn title() {
-        assert_eq!(window_title(None, false), "VR2Normal");
-        assert_eq!(window_title(Some(Path::new(r"C:\v\a b.mp4")), false), "VR2Normal — a b.mp4");
-        assert_eq!(window_title(Some(Path::new(r"C:\v\a.vr2n.json")), true), "VR2Normal — a.vr2n.json *");
+        assert_eq!(window_title(None, false), "FrameSteer VR");
+        assert_eq!(window_title(Some(Path::new(r"C:\v\a b.mp4")), false), "FrameSteer VR — a b.mp4");
+        assert_eq!(window_title(Some(Path::new(r"C:\v\a.vr2n.json")), true), "FrameSteer VR — a.vr2n.json *");
     }
     #[test] fn quit() {
         assert_eq!(quit_prompt(false, false), None);

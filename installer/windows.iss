@@ -1,4 +1,4 @@
-#define AppName "VR2Normal Rust"
+#define AppName "FrameSteer VR"
 #define FFmpegArchive "ffmpeg-9.1-essentials_build.zip"
 #define FFmpegUrl "https://github.com/GyanD/codexffmpeg/releases/download/9.1/" + FFmpegArchive
 #define FFmpegSHA256 "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
@@ -20,7 +20,13 @@ Compression=lzma2
 SolidCompression=yes
 ArchiveExtraction=full
 OutputDir={#InstallerDir}
-OutputBaseFilename=VR2Normal-Rust-Setup-{#AppVersion}-x64
+OutputBaseFilename=FrameSteer-VR-Setup-{#AppVersion}-x64
+
+[INI]
+Filename: "{app}\framesteer-install.ini"; Section: "FrameSteer"; Key: "Version"; String: "{#AppVersion}"
+
+[UninstallDelete]
+Type: files; Name: "{app}\framesteer-install.ini"
 
 [Tasks]
 Name: "ffmpeg"; Description: "Download FFmpeg and FFprobe (114 MB)"; GroupDescription: "Video tools:"

@@ -32,6 +32,15 @@ try {
     $installerDir = Join-Path $metadata.target_directory 'installer'
     & $Compiler "/DAppVersion=$version" "/DReleaseDir=$releaseDir" "/DInstallerDir=$installerDir" (Join-Path $PSScriptRoot 'windows.iss')
     if ($LASTEXITCODE) { throw 'Installer compilation failed' }
+
+    $dist = Join-Path $metadata.target_directory 'dist'
+    New-Item -ItemType Directory -Path $dist -Force | Out-Null
+    $zip = Join-Path $dist "FrameSteer-VR-$version-windows-x64.zip"
+    $files = @("$releaseDir\vr2normal.exe", "$releaseDir\vr2normal-cli.exe", 'README.md', 'LICENSE')
+    Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
+    $setup = "FrameSteer-VR-Setup-$version-x64.exe"
+    Copy-Item -LiteralPath (Join-Path $installerDir $setup) -Destination $dist -Force
+    Get-Item -LiteralPath (Join-Path $dist $setup), $zip
 } finally {
     Pop-Location
 }
