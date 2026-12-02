@@ -2,6 +2,7 @@ use crate::settings::hidden_command;
 use anyhow::{anyhow, ensure, Context, Result};
 use eframe::egui;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -279,7 +280,10 @@ fn check(installed: bool) -> Result<State> {
 
 fn powershell(script: &str) -> Result<Command> {
     let mut command = system_command("WindowsPowerShell/v1.0/powershell.exe")?;
-    command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    // Use Windows PowerShell's own module paths even when launched from PowerShell 7.
+    command
+        .env_remove("PSModulePath")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script]);
     Ok(command)
 }
 
@@ -332,13 +336,12 @@ fn download(update: Update, destination: Option<PathBuf>) -> Result<State> {
 }
 
 fn verify_hash(path: &Path, expected: &str) -> Result<()> {
-    let hash = powershell("(Get-FileHash -LiteralPath $env:FRAMESTEER_UPDATE_FILE -Algorithm SHA256 -ErrorAction Stop).Hash")?
-        .env("FRAMESTEER_UPDATE_FILE", path).output().context("Could not verify the package hash")?;
+    let mut file = std::fs::File::open(path).context("Could not open the update package")?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).context("Could not read the update package")?;
+    let digest = format!("{:x}", hash.finalize());
     ensure!(
-        hash.status.success()
-            && String::from_utf8_lossy(&hash.stdout)
-                .trim()
-                .eq_ignore_ascii_case(expected),
+        digest.eq_ignore_ascii_case(expected),
         "The update failed SHA-256 verification."
     );
     Ok(())

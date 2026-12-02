@@ -1,6 +1,6 @@
 [package]
 name = "vr2normal"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 default-run = "vr2normal"
@@ -14,3 +14,6 @@ eframe = { version = "0.37.0", features = ["wgpu"] }
 rfd = "0.18.0"
 ctrlc = "3"
 tempfile = "3.27"
+
+[target.'cfg(windows)'.dependencies]
+sha2 = "0.10"
